@@ -9,7 +9,11 @@ const (
 
 const (
 	AlgorithmECDSASHA256  = "ECDSA_SHA256"
+	AlgorithmECDSASHA384  = "ECDSA_SHA384"
+	AlgorithmECDSASHA512  = "ECDSA_SHA512"
 	AlgorithmRSAPSSSHA256 = "RSA_PSS_SHA256"
+	AlgorithmRSAPSSSHA384 = "RSA_PSS_SHA384"
+	AlgorithmRSAPSSSHA512 = "RSA_PSS_SHA512"
 	AlgorithmEd25519      = "Ed25519"
 )
 

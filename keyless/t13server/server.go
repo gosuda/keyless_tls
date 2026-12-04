@@ -54,11 +54,15 @@ type Config struct {
 	HandshakeBurstPerSource      int
 }
 
+type signatureCandidate struct {
+	scheme uint16
+	alg    string
+}
+
 type Server struct {
 	cfg Config
 
-	sigScheme          uint16
-	sigAlg             string
+	sigCandidates      []signatureCandidate
 	handshakeAdmission *admission.Limiter
 }
 
@@ -103,7 +107,7 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("parse leaf certificate: %w", err)
 	}
 
-	scheme, alg, err := determineSignatureScheme(leaf.PublicKey)
+	candidates, err := determineSignatureSchemes(leaf.PublicKey)
 	if err != nil {
 		return nil, err
 	}
@@ -116,9 +120,8 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	return &Server{
-		cfg:       cfg,
-		sigScheme: scheme,
-		sigAlg:    alg,
+		cfg:           cfg,
+		sigCandidates: candidates,
 		handshakeAdmission: admission.New(admission.Limits{
 			MaxConcurrent:  total,
 			MaxPerIdentity: perSource,
@@ -188,18 +191,37 @@ func parseCertificatesFromPEM(pemBytes []byte) ([][]byte, error) {
 	return certs, nil
 }
 
-func determineSignatureScheme(pub any) (uint16, string, error) {
+func (s *Server) selectSignatureScheme(ch *clientHelloInfo) (uint16, string, error) {
+	for _, candidate := range s.sigCandidates {
+		if ch.hasSignatureScheme(candidate.scheme) {
+			return candidate.scheme, candidate.alg, nil
+		}
+	}
+	return 0, "", fmt.Errorf("client does not support server signature scheme 0x%04x", s.sigCandidates[0].scheme)
+}
+
+func determineSignatureSchemes(pub any) ([]signatureCandidate, error) {
 	switch k := pub.(type) {
 	case *ecdsa.PublicKey:
-		if k.Curve == elliptic.P256() {
-			return SignatureSchemeECDSAP256SHA256, signrpc.AlgorithmECDSASHA256, nil
+		switch k.Curve {
+		case elliptic.P256():
+			return []signatureCandidate{{SignatureSchemeECDSAP256SHA256, signrpc.AlgorithmECDSASHA256}}, nil
+		case elliptic.P384():
+			return []signatureCandidate{{SignatureSchemeECDSAP384SHA384, signrpc.AlgorithmECDSASHA384}}, nil
+		case elliptic.P521():
+			return []signatureCandidate{{SignatureSchemeECDSAP521SHA512, signrpc.AlgorithmECDSASHA512}}, nil
+		default:
+			return nil, fmt.Errorf("unsupported ECDSA curve: %v", k.Curve.Params().Name)
 		}
-		return 0, "", fmt.Errorf("unsupported ECDSA curve: %v", k.Curve.Params().Name)
 	case *rsa.PublicKey:
-		return SignatureSchemeRSAPSSSHA256, signrpc.AlgorithmRSAPSSSHA256, nil
+		return []signatureCandidate{
+			{SignatureSchemeRSAPSSSHA256, signrpc.AlgorithmRSAPSSSHA256},
+			{SignatureSchemeRSAPSSSHA384, signrpc.AlgorithmRSAPSSSHA384},
+			{SignatureSchemeRSAPSSSHA512, signrpc.AlgorithmRSAPSSSHA512},
+		}, nil
 	case ed25519.PublicKey:
-		return SignatureSchemeEd25519, signrpc.AlgorithmEd25519, nil
+		return []signatureCandidate{{SignatureSchemeEd25519, signrpc.AlgorithmEd25519}}, nil
 	default:
-		return 0, "", fmt.Errorf("unsupported public key type: %T", pub)
+		return nil, fmt.Errorf("unsupported public key type: %T", pub)
 	}
 }

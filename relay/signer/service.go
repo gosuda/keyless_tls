@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"errors"
 	"fmt"
 	"sync"
@@ -186,6 +187,12 @@ func hashContentForAlgorithm(content []byte, algorithm string) ([]byte, error) {
 	case signrpc.AlgorithmECDSASHA256, signrpc.AlgorithmRSAPSSSHA256:
 		h := sha256.Sum256(content)
 		return h[:], nil
+	case signrpc.AlgorithmECDSASHA384, signrpc.AlgorithmRSAPSSSHA384:
+		h := sha512.Sum384(content)
+		return h[:], nil
+	case signrpc.AlgorithmECDSASHA512, signrpc.AlgorithmRSAPSSSHA512:
+		h := sha512.Sum512(content)
+		return h[:], nil
 	case signrpc.AlgorithmEd25519:
 		return content, nil
 	default:
@@ -202,9 +209,20 @@ func signByAlgorithm(signer crypto.Signer, digest []byte, algorithm string) ([]b
 	var compatible bool
 	switch pub := signer.Public().(type) {
 	case *ecdsa.PublicKey:
-		compatible = pub != nil && pub.Curve == elliptic.P256() && algorithm == signrpc.AlgorithmECDSASHA256
+		if pub != nil {
+			switch pub.Curve {
+			case elliptic.P256():
+				compatible = algorithm == signrpc.AlgorithmECDSASHA256
+			case elliptic.P384():
+				compatible = algorithm == signrpc.AlgorithmECDSASHA384
+			case elliptic.P521():
+				compatible = algorithm == signrpc.AlgorithmECDSASHA512
+			}
+		}
 	case *rsa.PublicKey:
-		compatible = pub != nil && algorithm == signrpc.AlgorithmRSAPSSSHA256
+		compatible = pub != nil && (algorithm == signrpc.AlgorithmRSAPSSSHA256 ||
+			algorithm == signrpc.AlgorithmRSAPSSSHA384 ||
+			algorithm == signrpc.AlgorithmRSAPSSSHA512)
 	case ed25519.PublicKey:
 		compatible = len(pub) == ed25519.PublicKeySize && algorithm == signrpc.AlgorithmEd25519
 	}
@@ -215,8 +233,16 @@ func signByAlgorithm(signer crypto.Signer, digest []byte, algorithm string) ([]b
 	switch algorithm {
 	case signrpc.AlgorithmECDSASHA256:
 		return signer.Sign(rand.Reader, digest, crypto.SHA256)
+	case signrpc.AlgorithmECDSASHA384:
+		return signer.Sign(rand.Reader, digest, crypto.SHA384)
+	case signrpc.AlgorithmECDSASHA512:
+		return signer.Sign(rand.Reader, digest, crypto.SHA512)
 	case signrpc.AlgorithmRSAPSSSHA256:
 		return signer.Sign(rand.Reader, digest, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256})
+	case signrpc.AlgorithmRSAPSSSHA384:
+		return signer.Sign(rand.Reader, digest, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA384})
+	case signrpc.AlgorithmRSAPSSSHA512:
+		return signer.Sign(rand.Reader, digest, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA512})
 	case signrpc.AlgorithmEd25519:
 		return signer.Sign(rand.Reader, digest, crypto.Hash(0))
 	default:

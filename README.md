@@ -515,9 +515,12 @@ The signing protocol has a **single endpoint with a transcript-bound contract**.
 carries the TLS 1.3 handshake transcript; the signer validates it and returns the
 `CertificateVerify` signature. There is no arbitrary-digest signing endpoint.
 
-Only ECDSA P-256 keys accept `ECDSA_SHA256`, RSA keys accept `RSA_PSS_SHA256`,
-and Ed25519 keys accept `Ed25519`. A mismatched key and algorithm returns
-HTTP 400 without signing.
+ECDSA keys accept only the algorithm matching their curve (P-256 → `ECDSA_SHA256`,
+P-384 → `ECDSA_SHA384`, P-521 → `ECDSA_SHA512`), RSA keys accept `RSA_PSS_SHA256` /
+`RSA_PSS_SHA384` / `RSA_PSS_SHA512`, and Ed25519 keys accept `Ed25519`. A mismatched
+key and algorithm returns HTTP 400 without signing. `t13server` negotiates TLS 1.3
+post-quantum hybrid key exchange (`SecP384r1MLKEM1024`, `X25519MLKEM768`,
+`SecP256r1MLKEM768`) ahead of classical fallback (`X25519`, `P-384`, `P-256`).
 
 Request:
 

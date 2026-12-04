@@ -2,7 +2,6 @@ package t13server
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
@@ -445,11 +444,9 @@ func (c *Conn) handshake(ctx context.Context, s *Server) error {
 	if !ch.hasAES128GCM {
 		return errors.New("client does not support TLS_AES_128_GCM_SHA256 (0x1301)")
 	}
-	if len(ch.x25519KeyShare) != 32 {
-		return errors.New("client did not provide X25519 key share")
-	}
-	if !ch.hasSignatureScheme(s.sigScheme) {
-		return fmt.Errorf("client does not support server signature scheme 0x%04x", s.sigScheme)
+	sigScheme, sigAlg, err := s.selectSignatureScheme(ch)
+	if err != nil {
+		return err
 	}
 
 	// 2. Select ALPN
@@ -466,15 +463,15 @@ func (c *Conn) handshake(ctx context.Context, s *Server) error {
 		}
 	}
 
-	// 3. Generate Server Key Share (X25519)
-	serverPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	// 3. Negotiate key share (preferring post-quantum hybrids over classical groups)
+	selectedGroup, serverKeyShare, sharedSecret, err := negotiateKeyShare(ch.keyShares)
 	if err != nil {
-		return fmt.Errorf("generate x25519 key: %w", err)
+		return err
 	}
-	serverPub := serverPriv.PublicKey().Bytes()
+	defer clear(sharedSecret)
 
 	// 4. Build ServerHello
-	shBytes, err := buildServerHello(ch.legacySessionID, serverPub)
+	shBytes, err := buildServerHello(ch.legacySessionID, selectedGroup, serverKeyShare)
 	if err != nil {
 		return fmt.Errorf("build server hello: %w", err)
 	}
@@ -488,15 +485,6 @@ func (c *Conn) handshake(ctx context.Context, s *Server) error {
 	}
 
 	// 5. Compute Handshake Traffic Secrets
-	clientCurvePub, err := ecdh.X25519().NewPublicKey(ch.x25519KeyShare)
-	if err != nil {
-		return fmt.Errorf("invalid client key share: %w", err)
-	}
-	sharedSecret, err := serverPriv.ECDH(clientCurvePub)
-	if err != nil {
-		return fmt.Errorf("ecdh failed: %w", err)
-	}
-
 	zeroKey := make([]byte, sha256.Size)
 	earlySecret, err := hkdfExtract(zeroKey, nil)
 	if err != nil {
@@ -544,7 +532,7 @@ func (c *Conn) handshake(ctx context.Context, s *Server) error {
 	}
 	sigReq := &signrpc.TranscriptSignRequest{
 		KeyID:               s.cfg.KeyID,
-		Algorithm:           s.sigAlg,
+		Algorithm:           sigAlg,
 		Binding:             c.binding,
 		ClientHello:         ch.raw,
 		ServerHello:         shBytes,
@@ -568,7 +556,7 @@ func (c *Conn) handshake(ctx context.Context, s *Server) error {
 		return errors.New("remote transcript signing: response signature is empty")
 	}
 
-	cvBytes := buildCertificateVerify(s.sigScheme, sigResp.Signature)
+	cvBytes := buildCertificateVerify(sigScheme, sigResp.Signature)
 
 	// 9. Server Finished
 	h2 := sha256.New()
@@ -666,7 +654,7 @@ func (c *Conn) handshake(ctx context.Context, s *Server) error {
 		NegotiatedProtocol:         negotiatedALPN,
 		NegotiatedProtocolIsMutual: true,
 		CipherSuite:                tls.TLS_AES_128_GCM_SHA256,
-		CurveID:                    tls.X25519,
+		CurveID:                    selectedGroup,
 		LocalCertificate:           s.cfg.Certificates,
 	}
 

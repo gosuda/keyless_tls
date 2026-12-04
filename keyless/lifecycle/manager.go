@@ -391,7 +391,7 @@ func (m *Manager) issueBundleLocked(leaseID string, epoch int, metadata map[stri
 		return IdentityBundle{}, ErrInvalidCert
 	}
 
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), m.cfg.Rand)
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), m.cfg.Rand)
 	if err != nil {
 		return IdentityBundle{}, fmt.Errorf("generate key: %w", err)
 	}

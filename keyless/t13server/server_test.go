@@ -1919,8 +1919,11 @@ func TestTLS13Server_ConnectionStateServerSemantics(t *testing.T) {
 	if cs.CipherSuite != tls.TLS_AES_128_GCM_SHA256 {
 		t.Fatalf("unexpected cipher suite: %x", cs.CipherSuite)
 	}
-	if cs.CurveID != tls.X25519 {
-		t.Fatalf("unexpected curve: %v", cs.CurveID)
+	if cs.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("unexpected curve: %v (want X25519MLKEM768)", cs.CurveID)
+	}
+	if cs.CurveID != client.ConnectionState().CurveID {
+		t.Fatalf("curve mismatch: server=%v client=%v", cs.CurveID, client.ConnectionState().CurveID)
 	}
 	if !cs.NegotiatedProtocolIsMutual {
 		t.Fatal("expected NegotiatedProtocolIsMutual true to match stdlib server behavior")

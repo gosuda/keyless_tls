@@ -1,7 +1,10 @@
 package t13server
 
 import (
+	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,14 +25,38 @@ const (
 	extensionSupportedVersions   = 0x002b
 	extensionKeyShare            = 0x0033
 
-	groupX25519  = 0x001d
-	versionTLS13 = 0x0304
+	groupCurveP256          = uint16(tls.CurveP256)          // 0x0017
+	groupCurveP384          = uint16(tls.CurveP384)          // 0x0018
+	groupX25519             = uint16(tls.X25519)             // 0x001d
+	groupSecP256r1MLKEM768  = uint16(tls.SecP256r1MLKEM768)  // 0x11eb
+	groupX25519MLKEM768     = uint16(tls.X25519MLKEM768)     // 0x11ec
+	groupSecP384r1MLKEM1024 = uint16(tls.SecP384r1MLKEM1024) // 0x11ed
+	versionTLS13            = 0x0304
 
 	// Supported signature schemes
 	SignatureSchemeECDSAP256SHA256 = 0x0403
+	SignatureSchemeECDSAP384SHA384 = 0x0503
+	SignatureSchemeECDSAP521SHA512 = 0x0603
 	SignatureSchemeRSAPSSSHA256    = 0x0804
+	SignatureSchemeRSAPSSSHA384    = 0x0805
+	SignatureSchemeRSAPSSSHA512    = 0x0806
 	SignatureSchemeEd25519         = 0x0807
+
+	ecdhP256PointSize   = 65
+	ecdhP384PointSize   = 97
+	ecdhX25519PointSize = 32
 )
+
+// serverKeySharePreference orders key exchange groups with post-quantum hybrids
+// strictly preferred over classical groups.
+var serverKeySharePreference = []uint16{
+	groupSecP384r1MLKEM1024,
+	groupX25519MLKEM768,
+	groupSecP256r1MLKEM768,
+	groupX25519,
+	groupCurveP384,
+	groupCurveP256,
+}
 
 type clientHelloInfo struct {
 	raw              []byte
@@ -38,7 +65,7 @@ type clientHelloInfo struct {
 	serverName       string
 	alpnProtocols    []string
 	signatureSchemes []uint16
-	x25519KeyShare   []byte
+	keyShares        map[uint16][]byte
 	hasTLS13Version  bool
 	hasAES128GCM     bool
 }
@@ -167,6 +194,7 @@ func parseClientHello(data []byte) (*clientHelloInfo, error) {
 			if len(body) >= 2 {
 				sharesLen := int(binary.BigEndian.Uint16(body[:2]))
 				sPos := 2
+				seenGroups := make(map[uint16]struct{})
 				for sPos+4 <= 2+sharesLen && sPos+4 <= len(body) {
 					grp := binary.BigEndian.Uint16(body[sPos : sPos+2])
 					kLen := int(binary.BigEndian.Uint16(body[sPos+2 : sPos+4]))
@@ -174,8 +202,15 @@ func parseClientHello(data []byte) (*clientHelloInfo, error) {
 					if sPos+kLen > len(body) {
 						break
 					}
-					if grp == groupX25519 && kLen == 32 {
-						info.x25519KeyShare = body[sPos : sPos+kLen]
+					if _, dup := seenGroups[grp]; dup {
+						return nil, fmt.Errorf("duplicate client key share for group 0x%04x", grp)
+					}
+					seenGroups[grp] = struct{}{}
+					if expectedLen, supported := expectedClientKeyShareLen(grp); supported && kLen == expectedLen {
+						if info.keyShares == nil {
+							info.keyShares = make(map[uint16][]byte)
+						}
+						info.keyShares[grp] = body[sPos : sPos+kLen]
 					}
 					sPos += kLen
 				}
@@ -228,18 +263,149 @@ func parseClientHello(data []byte) (*clientHelloInfo, error) {
 	return info, nil
 }
 
-func buildServerHello(sessionID []byte, serverX25519Pub []byte) ([]byte, error) {
+func expectedClientKeyShareLen(grp uint16) (int, bool) {
+	switch grp {
+	case groupX25519:
+		return ecdhX25519PointSize, true
+	case groupCurveP256:
+		return ecdhP256PointSize, true
+	case groupCurveP384:
+		return ecdhP384PointSize, true
+	case groupX25519MLKEM768:
+		return mlkem.EncapsulationKeySize768 + ecdhX25519PointSize, true
+	case groupSecP256r1MLKEM768:
+		return ecdhP256PointSize + mlkem.EncapsulationKeySize768, true
+	case groupSecP384r1MLKEM1024:
+		return ecdhP384PointSize + mlkem.EncapsulationKeySize1024, true
+	default:
+		return 0, false
+	}
+}
+
+func negotiateKeyShare(clientShares map[uint16][]byte) (tls.CurveID, []byte, []byte, error) {
+	for _, grp := range serverKeySharePreference {
+		clientShare, ok := clientShares[grp]
+		if !ok {
+			continue
+		}
+		serverShare, sharedSecret, err := computeServerKeyShare(grp, clientShare)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		return tls.CurveID(grp), serverShare, sharedSecret, nil
+	}
+	return 0, nil, nil, errors.New("client did not provide a supported key share")
+}
+
+func computeServerKeyShare(grp uint16, clientShare []byte) (serverShare, sharedSecret []byte, err error) {
+	switch grp {
+	case groupX25519:
+		return computeECDHKeyShare(ecdh.X25519(), clientShare)
+	case groupCurveP256:
+		return computeECDHKeyShare(ecdh.P256(), clientShare)
+	case groupCurveP384:
+		return computeECDHKeyShare(ecdh.P384(), clientShare)
+	case groupX25519MLKEM768:
+		// draft-ietf-tls-ecdhe-mlkem: X25519MLKEM768 puts ML-KEM-768 first.
+		mlkemShare := clientShare[:mlkem.EncapsulationKeySize768]
+		ecdhShare := clientShare[mlkem.EncapsulationKeySize768:]
+		ek, err := mlkem.NewEncapsulationKey768(mlkemShare)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid ML-KEM-768 client key share: %w", err)
+		}
+		ecdhPub, ecdhSS, err := computeECDHKeyShare(ecdh.X25519(), ecdhShare)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer clear(ecdhSS)
+		mlkemSS, mlkemCT := ek.Encapsulate()
+		defer clear(mlkemSS)
+		serverShare = make([]byte, 0, len(mlkemCT)+len(ecdhPub))
+		serverShare = append(serverShare, mlkemCT...)
+		serverShare = append(serverShare, ecdhPub...)
+		sharedSecret = make([]byte, 0, len(mlkemSS)+len(ecdhSS))
+		sharedSecret = append(sharedSecret, mlkemSS...)
+		sharedSecret = append(sharedSecret, ecdhSS...)
+		return serverShare, sharedSecret, nil
+	case groupSecP256r1MLKEM768:
+		// draft-ietf-tls-ecdhe-mlkem: SecP256r1MLKEM768 puts ECDH P-256 first.
+		ecdhShare := clientShare[:ecdhP256PointSize]
+		mlkemShare := clientShare[ecdhP256PointSize:]
+		ek, err := mlkem.NewEncapsulationKey768(mlkemShare)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid ML-KEM-768 client key share: %w", err)
+		}
+		ecdhPub, ecdhSS, err := computeECDHKeyShare(ecdh.P256(), ecdhShare)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer clear(ecdhSS)
+		mlkemSS, mlkemCT := ek.Encapsulate()
+		defer clear(mlkemSS)
+		serverShare = make([]byte, 0, len(ecdhPub)+len(mlkemCT))
+		serverShare = append(serverShare, ecdhPub...)
+		serverShare = append(serverShare, mlkemCT...)
+		sharedSecret = make([]byte, 0, len(ecdhSS)+len(mlkemSS))
+		sharedSecret = append(sharedSecret, ecdhSS...)
+		sharedSecret = append(sharedSecret, mlkemSS...)
+		return serverShare, sharedSecret, nil
+	case groupSecP384r1MLKEM1024:
+		// draft-ietf-tls-ecdhe-mlkem: SecP384r1MLKEM1024 puts ECDH P-384 first.
+		ecdhShare := clientShare[:ecdhP384PointSize]
+		mlkemShare := clientShare[ecdhP384PointSize:]
+		ek, err := mlkem.NewEncapsulationKey1024(mlkemShare)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid ML-KEM-1024 client key share: %w", err)
+		}
+		ecdhPub, ecdhSS, err := computeECDHKeyShare(ecdh.P384(), ecdhShare)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer clear(ecdhSS)
+		mlkemSS, mlkemCT := ek.Encapsulate()
+		defer clear(mlkemSS)
+		serverShare = make([]byte, 0, len(ecdhPub)+len(mlkemCT))
+		serverShare = append(serverShare, ecdhPub...)
+		serverShare = append(serverShare, mlkemCT...)
+		sharedSecret = make([]byte, 0, len(ecdhSS)+len(mlkemSS))
+		sharedSecret = append(sharedSecret, ecdhSS...)
+		sharedSecret = append(sharedSecret, mlkemSS...)
+		return serverShare, sharedSecret, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported key share group: 0x%04x", grp)
+	}
+}
+
+func computeECDHKeyShare(curve ecdh.Curve, clientShare []byte) ([]byte, []byte, error) {
+	clientPub, err := curve.NewPublicKey(clientShare)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid client key share: %w", err)
+	}
+	serverPriv, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate ecdh key: %w", err)
+	}
+	sharedSecret, err := serverPriv.ECDH(clientPub)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ecdh failed: %w", err)
+	}
+	return serverPriv.PublicKey().Bytes(), sharedSecret, nil
+}
+
+func buildServerHello(sessionID []byte, selectedGroup tls.CurveID, serverKeyShare []byte) ([]byte, error) {
 	// Extensions:
 	// 1. supported_versions (type=0x002b, len=2, 0x0304) -> 6 bytes
-	// 2. key_share (type=0x0033, len=36: group=0x001d, kLen=32, key=32 bytes) -> 40 bytes
-	var extBuf []byte
+	// 2. key_share (type=0x0033, len=4+len(serverKeyShare): group, kLen, key_exchange)
+	keyShareExtLen := 4 + len(serverKeyShare)
+	extBuf := make([]byte, 0, 6+4+keyShareExtLen)
 	// supported_versions
 	extBuf = append(extBuf, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04)
 	// key_share
-	extBuf = append(extBuf, 0x00, 0x33, 0x00, 0x24) // extType 0x0033, extLen 36 (0x0024)
-	extBuf = append(extBuf, 0x00, 0x1d)             // group X25519
-	extBuf = append(extBuf, 0x00, 0x20)             // key_exchange length 32
-	extBuf = append(extBuf, serverX25519Pub...)
+	extBuf = binary.BigEndian.AppendUint16(extBuf, extensionKeyShare)
+	extBuf = binary.BigEndian.AppendUint16(extBuf, uint16(keyShareExtLen))
+	extBuf = binary.BigEndian.AppendUint16(extBuf, uint16(selectedGroup))
+	extBuf = binary.BigEndian.AppendUint16(extBuf, uint16(len(serverKeyShare)))
+	extBuf = append(extBuf, serverKeyShare...)
 
 	bodyLen := 2 + 32 + 1 + len(sessionID) + 2 + 1 + 2 + len(extBuf)
 	out := make([]byte, 4+bodyLen)

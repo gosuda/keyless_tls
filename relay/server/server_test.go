@@ -139,6 +139,51 @@ func TestSignHandler_Success(t *testing.T) {
 	}
 }
 
+func TestSignHandler_RejectsAmbiguousJSON(t *testing.T) {
+	key := mustRSAKey(t)
+	valid := validSignBody(t)
+	validText := string(valid)
+	prependMember := func(member string) []byte {
+		return []byte("{" + member + "," + validText[1:])
+	}
+	invalidUTF8 := bytes.Replace(valid, []byte(`"nonce":"nonce"`), []byte("\"nonce\":\"no\xffnce\""), 1)
+	tests := []struct {
+		name string
+		body []byte
+		want int
+	}{
+		{"valid", valid, 200},
+		{"valid_trailing_whitespace", []byte(validText + "\n"), 200},
+		{"null_root", []byte("null"), 400},
+		{"non_object_root", []byte("[]"), 400},
+		{"duplicate_key_id", prependMember(`"key_id":"other-key"`), 400},
+		{"duplicate_algorithm", prependMember(`"algorithm":"` + signrpc.AlgorithmEd25519 + `"`), 400},
+		{"duplicate_binding", prependMember(`"binding":"AQ=="`), 400},
+		{"duplicate_escaped_client_hello", prependMember(`"client\u005fhello":"Y2g="`), 400},
+		{"unknown_field", prependMember(`"digest":"AQ=="`), 400},
+		{"case_variant_field", prependMember(`"KEY_ID":"other-key"`), 400},
+		{"trailing_json_value", []byte(validText + `{}`), 400},
+		{"trailing_garbage", []byte(validText + ` garbage`), 400},
+		{"invalid_utf8", invalidUTF8, 400},
+		{"malformed_truncated_object", []byte(validText[:len(validText)-1]), 400},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := signHandler(&signer.Service{Store: staticStore{signer: key}})
+			req := httptest.NewRequest(http.MethodPost, signrpc.SignPath, bytes.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != tc.want {
+				t.Fatalf("status = %d, want %d, body=%s", rr.Code, tc.want, rr.Body.String())
+			}
+			if tc.want == 400 && !strings.Contains(rr.Body.String(), "invalid json body") {
+				t.Fatalf("expected invalid json body rejection, got: %s", rr.Body.String())
+			}
+		})
+	}
+}
+
 func TestSignHandler_RejectsLegacyDigestContract(t *testing.T) {
 	// Compatibility matrix: the /v1/sign wire contract is transcript-bound.
 	// The request below is a fully valid legacy digest-shaped request — a
@@ -167,8 +212,8 @@ func TestSignHandler_RejectsLegacyDigestContract(t *testing.T) {
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected legacy digest request to be rejected with 400, got %d, body=%s", rr.Code, rr.Body.String())
 	}
-	if !strings.Contains(rr.Body.String(), "missing required handshake transcript field") {
-		t.Fatalf("expected transcript-contract rejection reason, got: %s", rr.Body.String())
+	if !strings.Contains(rr.Body.String(), "invalid json body") {
+		t.Fatalf("expected strict-decoding rejection reason, got: %s", rr.Body.String())
 	}
 }
 

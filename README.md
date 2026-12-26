@@ -548,6 +548,8 @@ Response:
 }
 ```
 
+The request body is decoded strictly as a single UTF-8 JSON object. Unknown or case-variant fields, duplicate object members (including escaped spellings of a field name), invalid UTF-8, malformed members, and any trailing JSON value or garbage after the object are rejected with HTTP 400 (`invalid json body`) before signing. Trailing whitespace is allowed. The 512 KiB request-body limit and the server read deadlines are unchanged, and clients that marshal `TranscriptSignRequest` remain compatible.
+
 #### Wire compatibility matrix (intentional protocol break)
 
 The `/v1/sign` contract changed from the legacy digest-based schema to the transcript-bound
@@ -556,7 +558,7 @@ schema above. This is an intentional breaking change: mixed old/new deployments 
 | client \ server       | new server (transcript-bound)              | old server (≤ legacy digest schema)          |
 | --------------------- | ------------------------------------------ | -------------------------------------------- |
 | new client            | works                                      | broken: legacy server rejects the transcript request schema |
-| old client (digest)   | rejected with HTTP 400 (`missing required handshake transcript field`) | works (legacy) |
+| old client (digest)   | rejected with HTTP 400 (`invalid json body`) | works (legacy) |
 
 The relay tests pin the break: a legacy digest-shaped request to `/v1/sign` is rejected with
 `400 Bad Request`, never silently reinterpreted. Deployments that still run the legacy digest

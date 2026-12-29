@@ -475,6 +475,55 @@ go run ./examples/tunnel-http \
   -root-ca certs/relay-ca.crt
 ```
 
+### External TLS interoperability test (OpenSSL and curl)
+
+The test in `examples/tunnel-http/interop_test.go` builds the unmodified
+`cmd/relay-signer` and `examples/tunnel-http` binaries from this tree,
+generates ephemeral certificates in a temporary directory (a server CA for
+the tunnel leaf name `localhost` and the signer name `relay.internal`, and
+a client CA for the tunnel mTLS client certificate; the tunnel leaf private
+key is passed only to the signer process as `-sign-key`), and runs both
+processes on loopback only.
+
+It then:
+
+1. runs `openssl s_client` constrained to TLS 1.3, cipher suite
+   `TLS_AES_128_GCM_SHA256`, group `X25519`, and ALPN `http/1.1` only, and
+   requires the output to show the leaf and issuer names, `TLSv1.3`, the
+   cipher suite, `ALPN protocol: http/1.1`, and `Verify return code: 0 (ok)`, so a zero exit status
+   alone is not accepted; and
+2. runs `curl --tlsv1.3 --tls-max 1.3 --http1.1 --cacert <server CA> --resolve localhost:<port>:127.0.0.1`
+   and requires HTTP 200, `ssl_verify_result` 0, HTTP version 1.1, and the
+   exact body `keyless tls tunnel app`.
+
+It also adds five failure subtests, each starting a tunnel with one fault and requiring curl to fail with no expected body
+within a bounded time:
+
+- missing signer client certificate;
+- client certificate issued by an untrusted CA;
+- wrong `-key-id`;
+- a signer address where nothing listens; and
+- a signer address that accepts connections but never responds, so the tunnel signer client times out and the handshake fails within the same bound.
+
+The test bounds client requests and server startup, proxy environment
+variables are cleared for the child processes, processes are killed and
+waited on during cleanup, and the temporary directory (including all
+generated keys) is removed when the test ends.
+
+Prerequisites are `go`, `openssl`, and `curl` with TLS 1.3 support in
+`PATH`; the test skips when a tool is missing. Run from the repository
+root:
+
+```bash
+go test ./examples/tunnel-http/ -run TestInteropExternalTLS13OpenSSLAndCurl -count=1 -v -timeout 5m
+```
+
+The equivalent full-package command is:
+
+```bash
+go test ./examples/tunnel-http/ -count=1 -v -timeout 5m
+```
+
 ---
 
 ## Ownership

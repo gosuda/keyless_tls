@@ -84,6 +84,7 @@ func main() {
 		CertPEM:                      certPEM,
 		KeyID:                        *keyID,
 		TranscriptSigner:             rSigner,
+		NextProtos:                   []string{"http/1.1"},
 		MaxConcurrentHandshakes:      *maxHandshakes,
 		MaxHandshakesPerSource:       *maxPerSource,
 		HandshakesPerSourcePerSecond: *handshakeRate,

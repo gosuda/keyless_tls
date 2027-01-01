@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net"
@@ -143,13 +144,13 @@ func signHandlerWithLimits(service *signer.Service, limits admission.Limits) htt
 
 		r.Body = http.MaxBytesReader(w, r.Body, 512<<10) // 512 KiB for full cert chains and handshake fragments
 		defer r.Body.Close()
-		var req signrpc.TranscriptSignRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var req *signrpc.TranscriptSignRequest
+		if err := jsonv2.UnmarshalRead(r.Body, &req, jsonv2.RejectUnknownMembers(true)); err != nil || req == nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid json body")
 			return
 		}
 
-		resp, err := service.SignTranscript(r.Context(), &req)
+		resp, err := service.SignTranscript(r.Context(), req)
 		if err != nil {
 			status := http.StatusInternalServerError
 			switch {

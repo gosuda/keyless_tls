@@ -1504,6 +1504,42 @@ func awaitRead(t *testing.T, ch <-chan readResult) readResult {
 	}
 }
 
+func TestConn_PeerCloseWritePreservesResponse(t *testing.T) {
+	clientRaw, serverRaw := net.Pipe()
+	defer clientRaw.Close()
+	defer serverRaw.Close()
+	client, server := handshakeOverPipe(t, clientRaw, serverRaw)
+	if err := server.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	request := make(chan readResult, 1)
+	go func() {
+		data, err := io.ReadAll(server)
+		request <- readResult{data: string(data), err: err}
+	}()
+	if _, err := client.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitRead(t, request); got.err != nil || got.data != "request" {
+		t.Fatalf("ReadAll after CloseWrite = (%q, %v)", got.data, got.err)
+	}
+	if n, err := server.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("repeated Read = (%d, %v), want (0, EOF)", n, err)
+	}
+
+	reply := startRead(client)
+	if _, err := server.Write([]byte("response")); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitRead(t, reply); got.err != nil || got.data != "response" {
+		t.Fatalf("response after CloseWrite = (%q, %v)", got.data, got.err)
+	}
+}
+
 func TestConn_ReadDeadlineMidRecordKeepsPartialRecord(t *testing.T) {
 	tests := []struct {
 		name string

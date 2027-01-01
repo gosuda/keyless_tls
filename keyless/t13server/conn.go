@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -273,6 +274,10 @@ func (c *Conn) Read(b []byte) (int, error) {
 	for len(c.readBuf) == 0 {
 		innerType, payload, err := c.sess.inCipher.decryptRecord(&c.in)
 		if err != nil {
+			if err == errCloseNotify {
+				c.readErr = io.EOF
+				return 0, io.EOF
+			}
 			// A timeout keeps a partly received record in c.in for the next
 			// Read, as crypto/tls does. Any other failure ends the read side.
 			var netErr net.Error

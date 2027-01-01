@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -13,6 +14,42 @@ import (
 	"github.com/gosuda/keyless_tls/internal/testutil"
 	"github.com/gosuda/keyless_tls/relay/signrpc"
 )
+
+func TestConn_AlertReadSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		alert   []byte
+		wantEOF bool
+	}{
+		{"close_notify ignores legacy level", []byte{2, 0}, true},
+		{"warning", []byte{1, 90}, false},
+		{"fatal", []byte{2, 40}, false},
+		{"short", []byte{1}, false},
+		{"trailing data", []byte{1, 0, 1}, false},
+		{"plaintext", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cipher, err := newRecordCipher(make([]byte, 16), make([]byte, 12))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire := []byte{recordTypeAlert, 3, 3, 0, 2, 1, 0}
+			if tc.alert != nil {
+				wire, err = cipher.encryptRecord(recordTypeAlert, tc.alert)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cipher.seq = 0
+			}
+			conn := &Conn{in: recordReader{r: bytes.NewReader(wire)}, sess: &session{inCipher: cipher}}
+			conn.handshakeOnce.Do(func() {})
+			n, err := conn.Read(make([]byte, 1))
+			if n != 0 || err == nil || (err == io.EOF) != tc.wantEOF {
+				t.Fatalf("Read = (%d, %v), want EOF: %t", n, err, tc.wantEOF)
+			}
+		})
+	}
+}
 
 func TestConn_PostHandshakeHandshakeMessageRejected(t *testing.T) {
 	c1, c2 := net.Pipe()

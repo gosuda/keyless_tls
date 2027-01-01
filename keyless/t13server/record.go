@@ -24,7 +24,7 @@ const (
 var (
 	errBadRecordType   = errors.New("unexpected record type")
 	errBadRecordLength = errors.New("record length exceeds maximum")
-	errClosedRecord    = errors.New("tls connection closed by peer")
+	errCloseNotify     = errors.New("tls: received close_notify")
 )
 
 // recordReader reads whole TLS records from r. Received bytes stay in buf
@@ -149,14 +149,6 @@ func (rc *recordCipher) decryptRecord(rr *recordReader) (byte, []byte, error) {
 			continue
 		}
 
-		if recType == recordTypeAlert {
-			// Alert in plaintext before encryption or fatal alert
-			if len(payload) >= 2 && payload[0] == 2 { // Fatal alert
-				return 0, nil, fmt.Errorf("peer sent fatal alert: %d", payload[1])
-			}
-			return 0, nil, errClosedRecord
-		}
-
 		if recType != recordTypeApplicationData {
 			return 0, nil, fmt.Errorf("%w: got %x, want %x", errBadRecordType, recType, recordTypeApplicationData)
 		}
@@ -182,10 +174,15 @@ func (rc *recordCipher) decryptRecord(rr *recordReader) (byte, []byte, error) {
 		content := plaintextWithInner[:idx]
 
 		if innerType == recordTypeAlert {
-			if len(content) >= 2 && content[0] == 2 {
-				return 0, nil, fmt.Errorf("peer sent encrypted fatal alert: %d", content[1])
+			if len(content) != 2 {
+				return 0, nil, fmt.Errorf("tls: invalid alert length %d", len(content))
 			}
-			return 0, nil, errClosedRecord
+			// TLS 1.3 determines alert semantics from the description, not
+			// the legacy level field (RFC 8446 sections 6 and 6.1).
+			if content[1] == 0 {
+				return 0, nil, errCloseNotify
+			}
+			return 0, nil, fmt.Errorf("tls: peer sent alert %d", content[1])
 		}
 
 		return innerType, content, nil
